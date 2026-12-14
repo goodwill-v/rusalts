@@ -399,13 +399,14 @@
     <section id="tab-content" class="admin-tab-content">
       <div class="admin-panel">
         <h2>Режим публикаций</h2>
-        <div class="admin-actions" style="margin: 0;">
+        <div class="admin-actions" style="margin: 0; display: flex; align-items: center; gap: 1rem;">
           <label class="admin-switch">
             <input type="checkbox" id="ap-toggle" />
             <span class="admin-switch__track"></span>
             <span class="admin-switch__label">Автоматическая публикация новых новостей (без ручного одобрения)</span>
           </label>
           <span class="admin-msg" id="ap-msg"></span>
+          <div id="ap-no-info" style="margin-left: auto; text-align: right; display: none; padding: 0.5rem 0.9rem; border: 1px solid #d9a13c; background: rgba(217,161,60,0.08); border-radius: 8px; font-size: 0.9rem; color: var(--site-text, #374151);"></div>
         </div>
         <p class="admin-note" style="margin-bottom: 0;">Когда включено — сгенерированные новости публикуются на сайт сразу после генерации.</p>
       </div>
@@ -1134,6 +1135,18 @@ $("#bl-grant").addEventListener("click", async () => {
 async function loadContentTab() {
   const data = await api("/admin/api/content/settings");
   $("#ap-toggle").checked = !!data.auto_publish;
+  const noInfo = data.last_no_info_utc || "";
+  const noInfoBox = $("#ap-no-info");
+  if (noInfoBox) {
+    if (noInfo) {
+      const d = noInfo.slice(0, 10).split("-").reverse().join(".");
+      noInfoBox.style.display = "block";
+      noInfoBox.textContent = `${d}. По заданным критериям значимая информация не найдена`;
+    } else {
+      noInfoBox.style.display = "none";
+      noInfoBox.textContent = "";
+    }
+  }
 }
 
 $("#ap-toggle").addEventListener("change", async (e) => {

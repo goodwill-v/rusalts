@@ -91,7 +91,9 @@ class DigestState:
     max_pool: list[dict[str, Any]] = field(default_factory=list)  # накопленные МАКС-новости
     last_digest_utc: str = ""
     last_max_release_utc: str = ""
-    version: int = 1
+    stats_last_month: str = ""   # «YYYY-MM»: месяц, когда уже пропускали новость-счётчик (Шеф 21.12)
+    last_no_info_utc: str = ""   # последний прогон «значимой информации не найдено» (для админки)
+    version: int = 2
 
 
 def _state_path() -> Path:
@@ -114,7 +116,9 @@ def load_digest_state() -> DigestState:
         max_pool=[x for x in (raw.get("max_pool") or []) if isinstance(x, dict)],
         last_digest_utc=str(raw.get("last_digest_utc") or ""),
         last_max_release_utc=str(raw.get("last_max_release_utc") or ""),
-        version=int(raw.get("version") or 1),
+        stats_last_month=str(raw.get("stats_last_month") or ""),
+        last_no_info_utc=str(raw.get("last_no_info_utc") or ""),
+        version=int(raw.get("version") or 2),
     )
 
 
