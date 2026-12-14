@@ -91,8 +91,8 @@ class DigestState:
     max_pool: list[dict[str, Any]] = field(default_factory=list)  # накопленные МАКС-новости
     last_digest_utc: str = ""
     last_max_release_utc: str = ""
-    stats_last_month: str = ""   # «YYYY-MM»: месяц, когда уже пропускали новость-счётчик (Шеф 21.12)
-    last_no_info_utc: str = ""   # последний прогон «значимой информации не найдено» (для админки)
+    stats_last_month: str = ""   # «YYYY-MM»: месяц, когда уже выходила новость-счётчик (Шеф 14.12)
+    last_no_info_utc: str = ""   # последний прогон «значимая информация не найдена» (для окна в админке, Шеф 14.12)
     version: int = 2
 
 
