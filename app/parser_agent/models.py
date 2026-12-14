@@ -25,6 +25,7 @@ class FetchResult:
     last_modified: str | None
     content_type: str | None
     text: str
+    is_feed: bool = False  # RSS/Atom-лента: текст собран из записей, а не вырезан из HTML
 
 
 @dataclass(frozen=True)

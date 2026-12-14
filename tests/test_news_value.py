@@ -213,6 +213,16 @@ def test_summary_is_used_when_there_is_no_excerpt() -> None:
     assert sent["text"] == "Коротко: новая функция"
 
 
+def test_links_are_removed_from_scorer_text() -> None:
+    chat = FakeChat(['[{"id": 0, "score": 2, "why": "риск"}]'])
+    excerpt = "Налоговые изменения 2027 года: как пересчитать модель. https://klerk.ru/a/123/?utm_source=rss Следующая запись."
+
+    _run_filter([{"source_id": "s", "excerpt": excerpt}], chat)
+
+    (sent,) = _sent(chat)
+    assert sent["text"] == "Налоговые изменения 2027 года: как пересчитать модель. Следующая запись."
+
+
 def test_usage_is_reported_for_each_attempt() -> None:
     chat = FakeChat(['[{"id": 0, "score": 2, "why": "риск"}]'])
     seen: list[tuple[float, int]] = []
