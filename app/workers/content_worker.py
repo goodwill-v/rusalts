@@ -14,6 +14,7 @@ from app.content_store import (
     ContentItem,
     item_exists,
     load_item,
+    list_items,
     next_publication_id,
     save_item,
     set_status,
@@ -21,11 +22,21 @@ from app.content_store import (
 )
 from app.content_publish_flow import approve_publication_by_id
 from app.markdown_plain import clean_public_text_fragment, strip_markdown_public
+from app.news_dedup import DigestState, load_digest_state, save_digest_state
+from app.news_significance import counter_month, is_similar_to_any, is_stats_counter
 from app.observability import json_log
 from app.publishers.site import publish_to_site
 from app.queue_bus import CONSUMER_NAME, GROUP_CONTENT, STREAM_CONTENT_JOBS, consume_one, ensure_groups, get_redis
 from app.model_routing import content_choice
 from app.routerai import RouterAIError, chat_completion
+from app.source_novelty import (
+    NoveltyState,
+    PackageVerdict,
+    commit_package,
+    evaluate_package,
+    load_novelty_state,
+    save_novelty_state,
+)
 
 
 def _is_legal(items: list[dict]) -> bool:
@@ -40,11 +51,11 @@ def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _extract_article_excerpt(article_path: str, *, max_chars: int = 900) -> str:
+def _extract_article_text(article_path: str) -> str:
     """
-    ChangeItem сам по себе содержит только summary + ссылки.
-    Для осмысленного черновика читаем соответствующую KB-статью, которую создал парсер,
-    и берём короткий фрагмент «извлечённого текста».
+    «Извлечённый текст» KB-статьи, которую создал парсер (пробелы сжаты).
+    ChangeItem сам по себе содержит только summary + ссылки — текст статьи
+    нужен и для черновика, и чтобы понять, что в источнике нового.
     """
     p = Path(str(article_path or "").strip())
     if not p.is_file():
@@ -58,7 +69,11 @@ def _extract_article_excerpt(article_path: str, *, max_chars: int = 900) -> str:
     i = raw.find(marker)
     if i != -1:
         raw = raw[i + len(marker) :]
-    raw = " ".join((raw or "").split()).strip()
+    return " ".join((raw or "").split()).strip()
+
+
+def _extract_article_excerpt(article_path: str, *, max_chars: int = 900) -> str:
+    raw = _extract_article_text(article_path)
     if not raw:
         return ""
     return (raw[: max_chars - 1] + "…") if len(raw) > max_chars else raw
@@ -69,10 +84,13 @@ def _augment_items(items: list[dict], *, max_items: int = 40) -> list[dict]:
     for it in (items or [])[:max_items]:
         if not isinstance(it, dict):
             continue
-        excerpt = _extract_article_excerpt(str(it.get("article_path") or ""))
         it2 = dict(it)
-        if excerpt:
-            it2["excerpt"] = excerpt
+        if "excerpt" not in it2:
+            # После фильтра значимости элемент приходит с excerpt = новый фрагмент
+            # источника; без него читаем статью с начала.
+            excerpt = _extract_article_excerpt(str(it.get("article_path") or ""))
+            if excerpt:
+                it2["excerpt"] = excerpt
         out.append(it2)
     return out
 
@@ -409,12 +427,15 @@ def _fallback_publication(*, change_package_path: str, items: list[dict], error:
     return title, site_text, vk_text, sources, used_model
 
 
-async def _generate_texts(*, change_package_path: str, items: list[dict]) -> tuple[str, str, str, list[str], str]:
+async def _generate_texts(
+    *, change_package_path: str, items: list[dict], extra_rules: list[str] | None = None
+) -> tuple[str, str, str, list[str], str]:
     # Enrich items with short excerpts from KB articles, so RouterAI can produce a meaningful summary.
     items_aug = _augment_items(items)
     sources = sorted({str(it.get("source_url") or "").strip() for it in items_aug if it.get("source_url")})
     sources = [s for s in sources if s]
     recent = _load_recent_publications(limit=12)
+    extra = "".join(f"- {rule}\n" for rule in (extra_rules or []))
 
     has_legal = _is_legal(items_aug)
     choice = content_choice(has_legal=has_legal, main=config.CONTENT_MODEL_MAIN, heavy=config.CONTENT_MODEL_HEAVY)
@@ -490,7 +511,10 @@ async def _generate_texts(*, change_package_path: str, items: list[dict]) -> tup
                 "- ВК (`vk_text`): первый абзац — крючок (200 знаков), далее абзацы по 2–3 строки, эмодзи (🔹✅⚠️🚀🔥⚖️), "
                 "в конце призыв к действию и #АЛТ #автоматизация #цифровой_суверенитет или #ЗаконыИТ #AI\n"
                 "- Анти-дубль: если новая публикация похожа на `recent_publications` — фокус только на новом, отдели от уже известного.\n"
+                "- Опирайся только на `excerpt` и `summary` элементов: `excerpt` — фрагмент текста источника, "
+                "в нём только то новое, что появилось с прошлого раза. Не описывай то, чего нет во фрагментах.\n"
                 "- `internal_note`: факты для редактора, без комментариев про стиль.\n"
+                f"{extra}"
                 "\n"
                 f"Входные данные:\n{json.dumps(prompt, ensure_ascii=False)}"
             ),
@@ -693,6 +717,74 @@ async def handle_content_corporate_draft(*, payload: dict) -> None:
         json_log({"type": "content_corporate_auto_published", "publication_id": pub_id})
 
 
+# Фильтры значимости (Шеф 14.12): заголовок-счётчик не в свой месяц и повтор
+# недавнего заголовка публикацией не становятся.
+_BLOCK_RULES = {
+    "stats_counter": (
+        "ЗАПРЕТ: не начинай публикацию с цифры-счётчика (число организаций, записей в реестре, "
+        "подписчиков, репозиториев). Начни с события или вывода для бизнеса."
+    ),
+    "similar_title": (
+        "ЗАПРЕТ: заголовок повторяет недавнюю публикацию из `recent_publications`. "
+        "Начни с другого аспекта нового, о чём ещё не писали."
+    ),
+}
+
+
+def _recent_titles(*, limit: int = 20) -> list[str]:
+    return [str(r.get("title") or "").strip() for r in _load_recent_publications(limit=limit) if r.get("title")]
+
+
+def _blocked_reason(title: str, *, recent_titles: list[str], counter_allowed: bool) -> str:
+    if not counter_allowed and is_stats_counter(title):
+        return "stats_counter"
+    if is_similar_to_any(title, recent_titles):
+        return "similar_title"
+    return ""
+
+
+async def _generate_checked(
+    *, change_package_path: str, items: list[dict], counter_allowed: bool
+) -> tuple[str, str, str, list[str], str, str]:
+    """Генерация с пост-фильтром значимости. Возвращает тексты публикации и
+    причину блокировки ("" — публикация прошла). Заблокированный заголовок
+    перегенерируется один раз с явным запретом."""
+    recent_titles = _recent_titles()
+    extra_rules: list[str] = []
+    model = ""
+    reason = ""
+    for attempt in (1, 2):
+        title, site_text, vk_text, sources, model = await _generate_texts(
+            change_package_path=change_package_path, items=items, extra_rules=extra_rules
+        )
+        reason = _blocked_reason(title, recent_titles=recent_titles, counter_allowed=counter_allowed)
+        if not reason:
+            return title, site_text, vk_text, sources, model, ""
+        json_log({"type": "content_significance_blocked", "reason": reason, "attempt": attempt, "title": title[:200]})
+        extra_rules = [_BLOCK_RULES[reason]]
+    return "", "", "", [], model, reason
+
+
+def _stats_month_used(digest_state: DigestState, *, now: datetime) -> str:
+    """Месяц, когда счётчик уже выходил. Состояние пустое (первый запуск после
+    внедрения фильтра) — берём месяц самой поздней публикации-счётчика."""
+    if digest_state.stats_last_month:
+        return digest_state.stats_last_month
+    try:
+        return counter_month((it.created_at_utc or "", it.title or "") for it in list_items())
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _finish_without_publication(digest_state: DigestState, pkg: PackageVerdict, novelty: NoveltyState, *, now: datetime) -> None:
+    """Прогон без публикации: в админке — «значимая информация не найдена»,
+    текущие версии источников запоминаем."""
+    digest_state.last_no_info_utc = _now_utc_iso()
+    save_digest_state(digest_state)
+    commit_package(pkg, novelty, now=now)
+    save_novelty_state(novelty)
+
+
 async def handle_content_from_change_package(*, payload: dict) -> None:
     config.ensure_data_dirs()
     change_package_path = str(payload.get("change_package_path") or "").strip()
@@ -700,14 +792,33 @@ async def handle_content_from_change_package(*, payload: dict) -> None:
     if not isinstance(items, list):
         items = []
 
+    # Фильтры значимости (Шеф 14.12): в публикацию идут только элементы, которые
+    # принесли новый текст с прошлого прогона; «счётчики» (изменились только числа)
+    # — не чаще раза в месяц. Не осталось ничего — публикация не создаётся, а в
+    # админке загорается «значимая информация не найдена».
+    now = datetime.now(timezone.utc)
+    digest_state = load_digest_state()
+    stats_free = _stats_month_used(digest_state, now=now) != now.strftime("%Y-%m")
+    novelty = load_novelty_state()
+    pkg = evaluate_package(items, state=novelty, read_text=_extract_article_text, stats_free=stats_free)
+    if pkg.dropped:
+        json_log({"type": "content_significance_dropped", "dropped": pkg.dropped})
+    if not pkg.fresh:
+        _finish_without_publication(digest_state, pkg, novelty, now=now)
+        json_log({"type": "content_no_significant_info", "items_total": len(items), "dropped": len(pkg.dropped)})
+        return
+    items = pkg.fresh
+    counter_allowed = stats_free and not pkg.stats_released
+
     used_model = ""
     err_s = ""
+    blocked = ""
     # LLM should be mandatory for content generation (channels expansion); we retry on transient RouterAI failures.
     max_attempts = 4 if config.CONTENT_LLM_REQUIRED else 1
     for attempt in range(1, max_attempts + 1):
         try:
-            title, site_text, vk_text, sources, used_model = await _generate_texts(
-                change_package_path=change_package_path, items=items
+            title, site_text, vk_text, sources, used_model, blocked = await _generate_checked(
+                change_package_path=change_package_path, items=items, counter_allowed=counter_allowed
             )
             err_s = ""
             break
@@ -736,6 +847,12 @@ async def handle_content_from_change_package(*, payload: dict) -> None:
             )
             break
 
+    if blocked:
+        # Заголовок и со второй попытки — счётчик не в свой месяц или повтор недавней публикации.
+        _finish_without_publication(digest_state, pkg, novelty, now=now)
+        json_log({"type": "content_publication_blocked", "reason": blocked, "items": len(items)})
+        return
+
     pub_id = next_publication_id()
     # Собираем классификации из всех items для внутренней заметки
     all_classifications = sorted({str(it.get("classification") or "") for it in items if it.get("classification")})
@@ -756,6 +873,14 @@ async def handle_content_from_change_package(*, payload: dict) -> None:
         last_publish_error=(err_s or None),
     )
     save_item(item)
+
+    # Состояние фильтров: месяц счётчика, «не найдено» гасим, версии источников запоминаем.
+    if pkg.stats_released or is_stats_counter(title):
+        digest_state.stats_last_month = now.strftime("%Y-%m")
+    digest_state.last_no_info_utc = ""
+    save_digest_state(digest_state)
+    commit_package(pkg, novelty, now=now)
+    save_novelty_state(novelty)
 
     # For server automation we default to local_autoapprove; can be switched to email later.
     if config.CONTENT_APPROVAL_MODE == "local_autoapprove" and not (config.CONTENT_LLM_REQUIRED and err_s):

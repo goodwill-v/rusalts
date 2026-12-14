@@ -26,6 +26,7 @@ from app import config
 from app.content_store import ContentItem, next_publication_id, save_item
 from app.markdown_plain import sanitize_public_with_links
 from app.news_significance import (
+    counter_month,
     is_similar_to_any,
     is_stats_counter,
 )
@@ -561,11 +562,14 @@ async def run_news_digest_pipeline(payload: dict | None = None) -> DigestRunResu
             continue
         scored.append(score_candidate(it, topic_cfg, source_priority=sources.get(it.source_id).priority if sources.get(it.source_id) else "medium"))
 
-    # 3.5) Фильтры значимости (Шеф 21.12):
+    # 3.5) Фильтры значимости (Шеф 14.12):
     #  - новости-«счётчики» («Реестр операторов ПДн добрался до N…») — не чаще
     #    раза в месяц: первый счётчик месяца проходит, остальные отбрасываются;
     #  - схожие с уже отобранными в этом прогоне — отбрасываются.
-    stats_month = getattr(state, "stats_last_month", "") or ""
+    # Месяц счётчика: из состояния, а если оно пустое — из последних публикаций сайта.
+    stats_month = state.stats_last_month or counter_month(
+        (row.get("published_at_utc") or "", row.get("title") or "") for row in _load_published_index(limit=200)
+    )
     cur_month = now.strftime("%Y-%m")
     seen_titles: list[str] = []
     kept: list[ScoredCandidate] = []
@@ -690,12 +694,13 @@ async def run_news_digest_pipeline(payload: dict | None = None) -> DigestRunResu
 
     if created_any:
         state.last_digest_utc = _utc_now_iso()
+        state.last_no_info_utc = ""  # в админке «не найдено» гаснет после выхода выпуска
         res.ok = True
         res.reason = "created"
     else:
         res.reason = res.reason or "nothing_to_publish"
         # «По заданным критериям значимая информация не найдена» — фиксируем
-        # для окна в админке (Режим публикаций, решение Шефа 21.12)
+        # для окна в админке (Режим публикаций, решение Шефа 14.12)
         state.last_no_info_utc = _utc_now_iso()
     save_digest_state(state)
     json_log({"type": "news_digest_run_done", **{k: v for k, v in res.__dict__.items()}})
