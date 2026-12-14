@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import re
 from dataclasses import asdict
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from html import unescape
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ import httpx
 import yaml
 
 from app import config
+from app.news_feeds import canonical_url, parse_feed
 from app.observability import json_log
 from app.parser_agent.models import ChangeItem, FetchResult, Source
 
@@ -93,6 +96,110 @@ def _write_state(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+# --- RSS/Atom-ленты ---------------------------------------------------------------
+# Лента — это XML, а не HTML. Общий «вырезатель тегов» её портит: заголовок в CDATA
+# без «>» внутри уходит целиком (блок от «<» до первого «>» принят за тег), в тексте
+# остаётся дата сборки ленты, которая меняется при каждом запросе, а кодировку из
+# XML-декларации никто не читает (Гарант отдаёт windows-1251 без charset в заголовке).
+
+FEED_MAX_ITEMS = 30
+FEED_SUMMARY_CHARS = 500
+FEED_HEADLINE_CHARS = 160
+_FEED_HEAD_RE = re.compile(rb"^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!DOCTYPE[^>[]*\s*)?<(?:rss|feed|rdf:RDF)\b", re.IGNORECASE)
+_XML_ENCODING_RE = re.compile(rb"""<\?xml[^>]*?encoding\s*=\s*["']([\w.-]+)["']""", re.IGNORECASE)
+_CONTENT_TYPE_ENCODING_RE = re.compile(r"""charset\s*=\s*["']?([\w.-]+)""", re.IGNORECASE)
+_ANY_URL_RE = re.compile(r"https?://\S+")
+_URL_TAIL_RE = re.compile(r"\s+https?://\S+\s*$")
+
+
+def _decode_feed(body: bytes, content_type: str | None) -> str:
+    """Кодировка ленты: из заголовка ответа, иначе из XML-декларации, иначе UTF-8."""
+    enc = ""
+    m = _CONTENT_TYPE_ENCODING_RE.search(content_type or "")
+    if m:
+        enc = m.group(1)
+    if not enc:
+        m = _XML_ENCODING_RE.search(body[:400])
+        if m:
+            enc = m.group(1).decode("ascii", errors="replace")
+    if body.startswith(codecs.BOM_UTF8) and enc.lower().replace("-", "") in ("", "utf8"):
+        enc = "utf-8-sig"
+    for cand in (enc, "utf-8"):
+        if not cand:
+            continue
+        try:
+            return body.decode(cand)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return body.decode("utf-8", errors="replace")
+
+
+def _feed_date(raw: Any) -> str:
+    """Дата записи ленты → «ДД.ММ.ГГГГ» по UTC. Не разобралась — пусто."""
+    v = str(raw or "").strip()
+    if not v:
+        return ""
+    try:
+        try:
+            dt = parsedate_to_datetime(v)  # RSS 2.0: «Mon, 14 Dec 2026 18:35:00 +0300»
+        except (TypeError, ValueError):
+            dt = datetime.fromisoformat(v.replace("Z", "+00:00"))  # Atom: «2026-12-14T18:35:00+03:00»
+    except (TypeError, ValueError):
+        return ""
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%d.%m.%Y")
+
+
+def _feed_to_text(xml_text: str) -> str:
+    """Лента → строки записей: «[дата] Заголовок. Описание — ссылка».
+
+    Поля канала (дата сборки, описание сайта) не входят. Поэтому текст отличается
+    от прошлого только тогда, когда изменился набор записей.
+    """
+    try:
+        items = parse_feed(xml_text)
+    except Exception:  # noqa: BLE001 — XML не разбрался, значит ленты нет
+        return ""
+    lines: list[str] = []
+    for it in items[:FEED_MAX_ITEMS]:
+        title = str(it.get("title") or "").strip()
+        raw_url = str(it.get("url") or "").strip()
+        url = canonical_url(raw_url) or raw_url
+        # Ссылки внутри описания («Читать дальше …») убираем: ссылка записи стоит в конце строки.
+        summary = " ".join(_ANY_URL_RE.sub(" ", str(it.get("summary") or "")).split())
+        if len(summary) > FEED_SUMMARY_CHARS:
+            summary = summary[: FEED_SUMMARY_CHARS - 1].rstrip() + "…"
+        day = _feed_date(it.get("published"))
+        # Заголовок в ленте обычно без точки; отделяем его от описания.
+        head = f"[{day}] {title}".strip() if day else title
+        if head and not head.endswith((".", "!", "?", "…")):
+            head += "."
+        line = " ".join(p for p in (head, summary, url) if p)
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _feed_headline(text: str) -> str:
+    """Первая строка ленты без даты в скобках и без ссылки в конце, не длиннее FEED_HEADLINE_CHARS."""
+    first = re.sub(r"^\[[^\]]*\]\s*", "", (text or "").split("\n", 1)[0].strip())
+    first = " ".join(_URL_TAIL_RE.sub("", first).split())
+    if len(first) > FEED_HEADLINE_CHARS:
+        first = first[: FEED_HEADLINE_CHARS - 1].rstrip() + "…"
+    return first
+
+
+def _feed_summary(*, source_title: str, cur_text: str, is_new: bool, classification: str = "") -> str:
+    """Summary элемента пакета для ленты: сколько записей и заголовок первой.
+    `_human_summary` здесь бесполезна: тему она ищет в первых словах текста,
+    а для ленты это первая запись."""
+    count = len([line for line in cur_text.split("\n") if line.strip()])
+    cls_tag = f"[{classification}] " if classification and classification != "product.general" else ""
+    headline = _feed_headline(cur_text) or "записей нет"
+    return f"{cls_tag}{source_title}: {count} записей, первая — «{headline}» ({'Новое' if is_new else 'Обновление'})"
+
+
 def _strip_html_to_text(html: str) -> str:
     # Remove scripts/styles early.
     html = re.sub(r"(?is)<(script|style|noscript)\b.*?>.*?</\1>", " ", html)
@@ -133,8 +240,16 @@ async def _fetch(source: Source, *, client: httpx.AsyncClient) -> FetchResult:
         )
 
     raw_text = ""
+    is_feed = False
     if r.status_code < 400:
-        raw_text = _strip_html_to_text(r.text or "")
+        body = r.content or b""
+        if _FEED_HEAD_RE.match(body[:600]):
+            raw_text = _feed_to_text(_decode_feed(body, r.headers.get("content-type")))
+            is_feed = True
+        if not raw_text:
+            # Не лента или XML не разобрался — как раньше, вырезаем теги из HTML.
+            raw_text = _strip_html_to_text(r.text or "")
+            is_feed = False
 
     etag = r.headers.get("etag")
     last_mod = r.headers.get("last-modified")
@@ -146,6 +261,7 @@ async def _fetch(source: Source, *, client: httpx.AsyncClient) -> FetchResult:
         last_modified=str(last_mod).strip() if last_mod else None,
         content_type=r.headers.get("content-type"),
         text=raw_text,
+        is_feed=is_feed,
     )
 
 
@@ -167,6 +283,8 @@ def _classify(source: Source) -> tuple[str, str]:
         return "digital.sovereign", "Цифровой_суверенитет/Импортозамещение"
     if cat == "platform":
         return "platform.update", "Платформы/MAX_и_VK"
+    if cat == "news":
+        return "news.feed", "Новости_и_изменения/Новостные_ленты"
 
     # Fallback: URL-эвристика для legacy-совместимости
     ct = (source.content_type or "").lower()
@@ -476,6 +594,11 @@ async def run_once(*, limit: int | None = None) -> dict[str, Any]:
             # Для юридических и цифрового суверенитета — не фильтруем, каждый сигнал важен
             if classification.startswith("legal.") or classification.startswith("digital."):
                 is_noise = False
+            # Лента не фильтруется по длине: её текст — только записи, и любое отличие текста
+            # означает новую или ушедшую запись. А длина при этом почти не меняется: окно
+            # записей сдвинулось, и фильтр принял бы обновление за шум.
+            if fr.is_feed:
+                is_noise = False
             if is_noise:
                 json_log({
                     "type": "parser_change_filtered_noise",
@@ -531,7 +654,10 @@ async def run_once(*, limit: int | None = None) -> dict[str, Any]:
 
             # Более полезное для новостей резюме: источник + дата (если найдена) + тема.
             # При необходимости технический Δ сохраняется в KB-чейнджлог/статьях.
-            summary = _human_summary(source_title=src.title, prev_text=prev_text, cur_text=cur_text)
+            if fr.is_feed:
+                summary = _feed_summary(source_title=src.title, cur_text=cur_text, is_new=not prev_text)
+            else:
+                summary = _human_summary(source_title=src.title, prev_text=prev_text, cur_text=cur_text)
             item = ChangeItem(
                 item_id=_stable_id("chg", f"{src.id}:{ts}"),
                 ts_utc=ts,

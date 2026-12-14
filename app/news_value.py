@@ -50,6 +50,8 @@ TIMEOUT_S = 90.0
 REASON_LOW_VALUE = "low_value"
 REASON_UNSCORED = "unscored"
 
+_URL_RE = re.compile(r"https?://\S+")
+
 SYSTEM_PROMPT = """Ты — редактор, который отбирает новости для сайта АЛТ (Альтернативные Легальные Технологии).
 Читатели — руководители бизнесов и предприятий и разработчики.
 Миссия сайта: повышать эффективность деятельности за счёт автоматизации и автономизации процессов с помощью ИИ; подбирать инструменты под деятельность заказчика.
@@ -84,9 +86,10 @@ class ValueResult:
 
 
 def _entry(index: int, item: dict) -> dict:
-    """Что уходит оценщику: название источника и текст, который увидит генератор."""
+    """Что уходит оценщику: название источника и текст, который увидит генератор.
+    Ссылки убираем: в ленте они занимают место в отрывке, а пользы не описывают."""
     title = str(item.get("source_title") or item.get("source_id") or "").strip()
-    text = " ".join(str(item.get("excerpt") or item.get("summary") or "").split())
+    text = " ".join(_URL_RE.sub(" ", str(item.get("excerpt") or item.get("summary") or "")).split())
     return {"id": index, "title": title[:TITLE_CHARS], "text": text[:TEXT_CHARS]}
 
 
