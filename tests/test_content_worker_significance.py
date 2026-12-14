@@ -3,6 +3,8 @@
 Сеть не нужна: генерация подменяется мокой, каталоги — tmp_path.
 Проверяем, что в публикацию попадает только новое, счётчик выходит раз в месяц,
 а пустой прогон зажигает в админке «значимая информация не найдена».
+Оценка практической пользы здесь всегда пропускает элементы: она проверяется
+в test_content_worker_value.py.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import config
 from app.news_dedup import DigestState, load_digest_state, save_digest_state
+from app.news_value import ValueResult
 from app.source_novelty import load_novelty_state
 from app.workers import content_worker as cw
 
@@ -74,6 +77,11 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(config, "CONTENT_PUBLISHED_SITE_INDEX_PATH", tmp_path / "content" / "published" / "site" / "index.json")
     monkeypatch.setattr(config, "CONTENT_APPROVAL_MODE", "web")
     Path(config.CONTENT_ITEMS_DIR).mkdir(parents=True)
+
+    async def value_pass_all(items: list[dict], **kwargs) -> ValueResult:
+        return ValueResult(passed=[dict(it) for it in items])
+
+    monkeypatch.setattr(cw, "filter_by_reader_value", value_pass_all)
     return tmp_path
 
 

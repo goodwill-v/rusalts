@@ -24,11 +24,12 @@ from app.content_publish_flow import approve_publication_by_id
 from app.markdown_plain import clean_public_text_fragment, strip_markdown_public
 from app.news_dedup import DigestState, load_digest_state, save_digest_state
 from app.news_significance import counter_month, is_similar_to_any, is_stats_counter
+from app.news_value import filter_by_reader_value
 from app.observability import json_log
 from app.publishers.site import publish_to_site
 from app.queue_bus import CONSUMER_NAME, GROUP_CONTENT, STREAM_CONTENT_JOBS, consume_one, ensure_groups, get_redis
 from app.model_routing import content_choice
-from app.routerai import RouterAIError, chat_completion
+from app.routerai import RouterAIError, RouterAIUsage, chat_completion
 from app.source_novelty import (
     NoveltyState,
     PackageVerdict,
@@ -478,6 +479,7 @@ async def _generate_texts(
                 "1) Привлекают внимание посетителя в первой же строке\n"
                 "2) Объясняют «почему это важно для меня»\n"
                 "3) Ориентируют на услуги АЛТ (автоматизация, автономизация, юридический комплаенс, новинки ИИ)\n"
+                "4) Дают читателю действие: что он может сделать, какой инструмент применить, к какому сроку\n"
                 "Нельзя публиковать JSON, служебные инструкции или внутренние заметки. "
                 "Юридически чувствительные изменения — формулируй осторожно, без юр. советов, с ссылками на первоисточники."
             ),
@@ -512,7 +514,11 @@ async def _generate_texts(
                 "в конце призыв к действию и #АЛТ #автоматизация #цифровой_суверенитет или #ЗаконыИТ #AI\n"
                 "- Анти-дубль: если новая публикация похожа на `recent_publications` — фокус только на новом, отдели от уже известного.\n"
                 "- Опирайся только на `excerpt` и `summary` элементов: `excerpt` — фрагмент текста источника, "
-                "в нём только то новое, что появилось с прошлого раза. Не описывай то, чего нет во фрагментах.\n"
+                "в нём только то новое, что появилось с прошлого раза. Не описывай того, чего нет во фрагментах, "
+                "в том числе сроков, цифр и инструкций.\n"
+                "- Практическая польза обязательна: по каждому элементу покажи, что читатель может сделать уже сейчас — "
+                "шаг, инструмент, срок, цену или риск. Элемент, из которого не следует ни действия, ни риска, в публикацию не включай.\n"
+                "- `reader_value` элемента (может отсутствовать) — в чём польза элемента по оценке отборщика. Раскрой это место, остальное — фоном.\n"
                 "- `internal_note`: факты для редактора, без комментариев про стиль.\n"
                 f"{extra}"
                 "\n"
@@ -784,6 +790,21 @@ def _stats_month_used(digest_state: DigestState, *, now: datetime) -> str:
         return ""
 
 
+def _log_value_usage(usage: RouterAIUsage, attempt: int) -> None:
+    json_log(
+        {
+            "type": "routerai_usage",
+            "request_id": uuid.uuid4().hex,
+            "model": usage.model,
+            "tokens_in": usage.input_tokens,
+            "tokens_out": usage.output_tokens,
+            "cost_usd": usage.cost_usd,
+            "purpose": "content_reader_value",
+            "attempt": attempt,
+        }
+    )
+
+
 def _finish_without_publication(digest_state: DigestState, pkg: PackageVerdict, novelty: NoveltyState, *, now: datetime) -> None:
     """Прогон без публикации: в админке — «значимая информация не найдена»,
     текущие версии источников запоминаем."""
@@ -816,6 +837,28 @@ async def handle_content_from_change_package(*, payload: dict) -> None:
         json_log({"type": "content_no_significant_info", "items_total": len(items), "dropped": len(pkg.dropped)})
         return
     items = pkg.fresh
+
+    # Критерий практической пользы (Шеф 14.12): элемент без пользы для читателя —
+    # повод или цифра без действия — к генератору не попадает. Оценка не удалась —
+    # элементы идут без отбора, сбой пишет журнал.
+    value = await filter_by_reader_value(items, on_usage=_log_value_usage)
+    if value.error:
+        json_log({"type": "content_value_failed", "error": value.error, "items": len(items)})
+    else:
+        if value.dropped:
+            json_log({"type": "content_value_dropped", "dropped": value.dropped})
+        items = value.passed
+        if not items:
+            _finish_without_publication(digest_state, pkg, novelty, now=now)
+            json_log(
+                {
+                    "type": "content_no_significant_info",
+                    "items_total": len(payload.get("items") or []),
+                    "dropped": len(pkg.dropped),
+                    "low_value": len(value.dropped),
+                }
+            )
+            return
     counter_allowed = stats_free and not pkg.stats_released
 
     used_model = ""
