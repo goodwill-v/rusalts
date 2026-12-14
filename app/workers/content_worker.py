@@ -717,8 +717,8 @@ async def handle_content_corporate_draft(*, payload: dict) -> None:
         json_log({"type": "content_corporate_auto_published", "publication_id": pub_id})
 
 
-# Фильтры значимости (Шеф 14.12): заголовок-счётчик не в свой месяц и повтор
-# недавнего заголовка публикацией не становятся.
+# Фильтры значимости (Шеф 14.12): заголовок-счётчик не в свой месяц публикацией
+# не становится; повтор недавнего заголовка перегенерируется с запретом.
 _BLOCK_RULES = {
     "stats_counter": (
         "ЗАПРЕТ: не начинай публикацию с цифры-счётчика (число организаций, записей в реестре, "
@@ -747,8 +747,13 @@ async def _generate_checked(
     *, change_package_path: str, items: list[dict], counter_allowed: bool
 ) -> tuple[str, str, str, list[str], str, str]:
     """Генерация с пост-фильтром значимости. Возвращает тексты публикации и
-    причину блокировки ("" — публикация прошла). Заблокированный заголовок
-    перегенерируется один раз с явным запретом."""
+    причину блокировки ("" — публикация прошла).
+
+    Не прошедший проверку заголовок перегенерируется один раз с явным запретом.
+    Счётчик не в свой месяц и после этого не проходит — публикацию не сохраняем.
+    Похожесть на недавний заголовок после перегенерации не блокирует: новость в
+    источнике новая (иначе её не пустил бы фильтр новизны), а похожи бывают и
+    разные события одной серии — «вышла версия 26.37.0» и «вышла версия 26.37.1»."""
     recent_titles = _recent_titles()
     extra_rules: list[str] = []
     model = ""
@@ -762,6 +767,9 @@ async def _generate_checked(
             return title, site_text, vk_text, sources, model, ""
         json_log({"type": "content_significance_blocked", "reason": reason, "attempt": attempt, "title": title[:200]})
         extra_rules = [_BLOCK_RULES[reason]]
+    if reason == "similar_title":
+        json_log({"type": "content_significance_similar_passed", "title": title[:200]})
+        return title, site_text, vk_text, sources, model, ""
     return "", "", "", [], model, reason
 
 

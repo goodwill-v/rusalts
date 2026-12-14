@@ -230,6 +230,23 @@ def test_blocked_headline_then_normal_one_is_published(env: Path, monkeypatch: p
     assert _notice() == ""
 
 
+def test_similar_headline_is_regenerated_but_never_dropped(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rkn = env / "rkn.md"
+    _write_article(rkn, RKN.replace("Обращения граждан", "Обращения граждан Опубликован приказ о порядке подачи обращений"))
+    similar = "Госдума приняла закон о штрафах за утечки персональных данных"
+    model = FakeModel([similar, similar])
+    monkeypatch.setattr(cw, "_generate_texts", model)
+    # недавно выходило про то же, но иначе сформулированное
+    monkeypatch.setattr(cw, "_recent_titles", lambda *, limit=20: ["Штрафы за утечки персональных данных: Госдума приняла закон"])
+
+    _run([_item("pd.rkn.gov.ru", rkn)])
+
+    assert len(model.calls) == 2  # одна перегенерация с запретом повтора
+    assert any("ЗАПРЕТ" in rule for rule in model.calls[1][2])
+    assert _titles() == [similar]  # новость в источнике новая — не теряем
+    assert _notice() == ""
+
+
 def test_counter_headline_is_allowed_when_month_is_free(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     rkn = env / "rkn.md"
     _write_article(rkn, RKN)
