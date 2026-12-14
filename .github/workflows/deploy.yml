@@ -136,7 +136,7 @@ jobs:
                 \"${DEPLOY_PATH}/bot/vezpom/\" /opt/vezpom/; \
               systemctl restart vezpom; \
               sleep 3; \
-              curl -fsS http://127.0.0.1:4321/health; \
+              curl -fsS --retry 5 --retry-delay 2 --retry-all-errors http://127.0.0.1:4321/health; \
               echo \"==== VeZhPom bot deployed \$(date -Is) ====\" >> \"${DEPLOY_PATH}/deploy.log\"'"
 
       - name: Deploy Kupets bot (rsync + venv + systemd restart)
