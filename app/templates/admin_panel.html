@@ -15,11 +15,11 @@
       <button class="admin-tab-btn" data-tab="orders">🧾 Заказы и подписки</button>
       <button class="admin-tab-btn" data-tab="billing">💳 Биллинг</button>
       <button class="admin-tab-btn" data-tab="finance">📊 Финансы</button>
-      <button class="admin-tab-btn" data-tab="content">📰 Публикации</button>
+      <button class="admin-tab-btn" data-tab="content">📰 Новости сайта</button>
       <button class="admin-tab-btn" data-tab="diagnostics">📋 Диагностики</button>
       <button class="admin-tab-btn" data-tab="pdn">🔒 ПДн</button>
       <button class="admin-tab-btn" data-tab="expert">💬 Диалоги эксперта</button>
-      <button class="admin-tab-btn" data-tab="publications">📰 Публикации</button>
+      <button class="admin-tab-btn" data-tab="publications">📣 Публикации «Каналов»</button>
     </nav>
 
     <!-- ═══ Таб 1: Главная (редакция страницы) ═══ -->
@@ -395,8 +395,9 @@
       </div>
     </section>
 
-    <!-- ═══ Таб 5: Публикации ═══ -->
+    <!-- ═══ Таб: Новости сайта (автоновости из источников, очередь, корпоративная новость) ═══ -->
     <section id="tab-content" class="admin-tab-content">
+      <p class="admin-note">Новости сайта — что выходит в раздел «Новости» на rusalts.ru и во «ВКонтакте»: автоматические новости из источников (очередь ниже) и ваша собственная новость.</p>
       <div class="admin-panel">
         <h2>Режим публикаций</h2>
         <div class="admin-actions" style="margin: 0; display: flex; align-items: center; gap: 1rem;">
@@ -1131,7 +1132,7 @@ $("#bl-grant").addEventListener("click", async () => {
   } catch (e) { setMsg($("#bl-grant-msg"), "Ошибка: " + e.message, false); }
 });
 
-// ─── Таб 5: Публикации ───────────────────────────────────────────────────
+// ─── Таб: Новости сайта ────────────────────────────────────────────────────────
 async function loadContentTab() {
   const data = await api("/admin/api/content/settings");
   $("#ap-toggle").checked = !!data.auto_publish;
