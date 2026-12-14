@@ -331,7 +331,20 @@ async def api_content_clear_queue(_user: str = Depends(_require_admin_auth)) -> 
 
 @router.get("/admin/api/content/settings")
 async def api_content_settings(_user: str = Depends(_require_admin_auth)) -> JSONResponse:
-    return JSONResponse({"ok": True, "auto_publish": site_settings.get_auto_publish()})
+    # Окно «значимая информация не найдена» (Шеф 21.12): дата последнего
+    # пустого прогона автоконтента — из состояния дайджеста
+    last_no_info = ""
+    try:
+        from app.news_dedup import load_digest_state
+
+        last_no_info = (load_digest_state().last_no_info_utc or "")[:10]
+    except Exception:
+        last_no_info = ""
+    return JSONResponse({
+        "ok": True,
+        "auto_publish": site_settings.get_auto_publish(),
+        "last_no_info_utc": last_no_info,
+    })
 
 
 @router.post("/admin/api/content/settings")

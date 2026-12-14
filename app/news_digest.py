@@ -25,6 +25,10 @@ from urllib.parse import urlparse
 from app import config
 from app.content_store import ContentItem, next_publication_id, save_item
 from app.markdown_plain import sanitize_public_with_links
+from app.news_significance import (
+    is_similar_to_any,
+    is_stats_counter,
+)
 from app.news_dedup import (
     FactDedup,
     add_to_max_pool,
@@ -512,6 +516,8 @@ class DigestRunResult:
     max_pool_size: int = 0
     candidates_fetched: int = 0
     duplicates_skipped: int = 0
+    similar_skipped: int = 0
+    stats_dropped: int = 0
     selected_for_digest: int = 0
 
 
@@ -554,6 +560,32 @@ async def run_news_digest_pipeline(payload: dict | None = None) -> DigestRunResu
             res.duplicates_skipped += 1
             continue
         scored.append(score_candidate(it, topic_cfg, source_priority=sources.get(it.source_id).priority if sources.get(it.source_id) else "medium"))
+
+    # 3.5) Фильтры значимости (Шеф 21.12):
+    #  - новости-«счётчики» («Реестр операторов ПДн добрался до N…») — не чаще
+    #    раза в месяц: первый счётчик месяца проходит, остальные отбрасываются;
+    #  - схожие с уже отобранными в этом прогоне — отбрасываются.
+    stats_month = getattr(state, "stats_last_month", "") or ""
+    cur_month = now.strftime("%Y-%m")
+    seen_titles: list[str] = []
+    kept: list[ScoredCandidate] = []
+    stats_kept = 0
+    for s_cand in scored:
+        if is_stats_counter(s_cand.item.title, s_cand.item.summary):
+            if stats_kept == 0 and stats_month != cur_month:
+                stats_kept = 1
+                kept.append(s_cand)  # один счётчик месяца проходит
+            else:
+                res.stats_dropped += 1
+            continue
+        if is_similar_to_any(s_cand.item.title, seen_titles):
+            res.similar_skipped += 1
+            continue
+        kept.append(s_cand)
+        seen_titles.append(s_cand.item.title)
+    if stats_kept:
+        state.stats_last_month = cur_month
+    scored = kept
 
     # 4) Правило МАКС: копим в пул, в ежедневный дайджест не берём (ТЗ 2.3).
     max_items = [s.item for s in scored if s.is_max]
@@ -662,6 +694,9 @@ async def run_news_digest_pipeline(payload: dict | None = None) -> DigestRunResu
         res.reason = "created"
     else:
         res.reason = res.reason or "nothing_to_publish"
+        # «По заданным критериям значимая информация не найдена» — фиксируем
+        # для окна в админке (Режим публикаций, решение Шефа 21.12)
+        state.last_no_info_utc = _utc_now_iso()
     save_digest_state(state)
     json_log({"type": "news_digest_run_done", **{k: v for k, v in res.__dict__.items()}})
     return res
